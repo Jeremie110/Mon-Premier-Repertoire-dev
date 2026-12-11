@@ -35,6 +35,10 @@ label{display:block;font-size:.85rem;color:var(--mut);margin:10px 0 4px}
 .dirty{font-weight:600;color:var(--warn)}
 details summary{cursor:pointer;color:var(--mut);font-size:.9rem;margin-top:12px}
 details ol{margin:8px 0 0;padding-left:20px;color:var(--mut);font-size:.9rem}
+#transpoBody{max-height:420px;overflow:auto}
+#transpoBody h3{font-size:1rem;margin:12px 0 4px}
+#transpoBody ul{padding-left:18px;margin:6px 0;font-size:.9rem}
+#transpoBody li{margin-bottom:8px}
 [hidden]{display:none!important}
 </style>
 </head>
@@ -76,6 +80,12 @@ details ol{margin:8px 0 0;padding-left:20px;color:var(--mut);font-size:.9rem}
         <button class="btn primary" id="edSave">Valider cette étude</button>
         <button class="btn" id="edCancel">Annuler</button>
       </div>
+    </div>
+
+    <div class="card" id="transpoCard">
+      <h2>Transpositions identifiées et ajoutées</h2>
+      <p class="sub">Coups non écrits dans les études qui ramènent à une position déjà connue d'une autre ligne : ils sont ajoutés automatiquement aux boutons « Répertoire Blancs » et « Répertoire Noirs ». La liste se met à jour quand vous modifiez les études (avant publication).</p>
+      <div id="transpoBody"></div>
     </div>
 
     <div class="card" id="pubCard">
@@ -199,7 +209,137 @@ function mergeGames(games){
 }
 function countLeaves(n){ return n.children.length ? n.children.reduce((s,c) => s + countLeaves(c), 0) : 1; }
 
+/* ---------- transpositions ---------- */
+function posKey(fen){ return fen.split(' ').slice(0, 3).join(' '); }
+function mvKey(m){ return m.from + m.to + (m.promotion || ''); }
+function placementOf(fen){
+  let out = '';
+  fen.split(' ')[0].split('/').forEach(r => { for(const ch of r){ out += /\d/.test(ch) ? '.'.repeat(+ch) : ch; } });
+  return out;
+}
+function diffCount(a, b){ let d = 0; for(let i = 0; i < 64; i++) if(a[i] !== b[i]) d++; return d; }
 
+/* Dans un répertoire (études d'une même couleur réunies) :
+   1. deux nœuds qui montrent la même position à la même profondeur partagent leurs continuations ;
+   2. un coup non écrit qui mène à une position déjà connue (même nombre de demi-coups) est ajouté comme « transposition » :
+      - coup de l'adversaire : c'est un coup possible de la machine ;
+      - coup de l'élève : c'est un coup accepté (liste « alts ») ;
+      - coup non écrit de l'adversaire, suivi d'un coup de l'élève qui mène à une position connue : les deux sont ajoutés.
+   Renvoie la liste des transpositions ajoutées. */
+function addTranspositions(root, myColor){
+  const log = [];
+  const nodes = [], idx = {}, byPly = {};
+  (function walk(n, ply){
+    n.ply = ply; n.alts = []; n.pl = placementOf(n.fen); nodes.push(n);
+    const k = ply + '|' + posKey(n.fen);
+    (idx[k] || (idx[k] = [])).push(n);
+    (byPly[ply] || (byPly[ply] = [])).push(n);
+    n.children.forEach(c => walk(c, ply + 1));
+  })(root, 0);
+
+  Object.keys(idx).forEach(k => {
+    const g = idx[k];
+    if(g.length < 2) return;
+    const all = [];
+    g.forEach(n => n.children.forEach(c => { if(!all.some(x => mvKey(x) === mvKey(c))) all.push(c); }));
+    g.forEach(n => all.forEach(c => { if(!n.children.some(x => mvKey(x) === mvKey(c))) n.children.push(c); }));
+  });
+
+  const known = (ply, fen) => { const g = idx[ply + '|' + posKey(fen)]; return g && g.find(x => x.children.length); };
+  const mk = (m, fen, parent, t) => ({san:m.san, from:m.from, to:m.to, promotion:m.promotion || '', color:m.color, fen, parent,
+    children:t ? t.children : [], alts:t ? t.alts : [], comment:'', virtual:true, target:t || null});
+  const t0 = Date.now();
+
+  for(const n of nodes.slice()){
+    if(Date.now() - t0 > 4000) break;
+    const mine = (n.fen.split(' ')[1] === myColor);
+    const ch = new Chess(n.fen);
+    for(const m of ch.moves({verbose:true})){
+      const key = mvKey(m);
+      if(n.children.some(x => mvKey(x) === key) || n.alts.some(x => mvKey(x) === key)) continue;
+      ch.move({from:m.from, to:m.to, promotion:m.promotion});
+      const fen1 = ch.fen();
+      const t1 = known(n.ply + 1, fen1);
+      if(t1){
+        const v = mk(m, fen1, n, t1);
+        (mine ? n.alts : n.children).push(v);
+        log.push({kind: mine ? 'player' : 'machine', from:n, moves:[v], target:t1});
+      } else if(!mine){
+        /* coup de l'adversaire non écrit, puis coup de l'élève qui rejoint une position connue */
+        const pl1 = placementOf(fen1);
+        if((byPly[n.ply + 2] || []).some(t => t.children.length && diffCount(pl1, t.pl) <= 4)){
+          const v1 = mk(m, fen1, n, null);
+          for(const m2 of ch.moves({verbose:true})){
+            ch.move({from:m2.from, to:m2.to, promotion:m2.promotion});
+            const fen2 = ch.fen();
+            ch.undo();
+            const t2 = known(n.ply + 2, fen2);
+            if(t2) v1.children.push(mk(m2, fen2, v1, t2));
+          }
+          if(v1.children.length){
+            n.children.push(v1);
+            v1.children.forEach(v2 => log.push({kind:'machine+player', from:n, moves:[v1, v2], target:v2.target}));
+          }
+        }
+      }
+      ch.undo();
+    }
+  }
+  return log;
+}
+
+
+/* ---------- affichage des transpositions (notation française) ---------- */
+const FRMAP = {K:'R', Q:'D', R:'T', B:'F', N:'C'};
+const frSan = san => san.replace(/[KQRBN]/g, m => FRMAP[m]);
+function pathNodes(n){ const a = []; for(let x = n; x && x.parent; x = x.parent) a.unshift(x); return a; }
+function fmtMoves(nodes, startPly){
+  return nodes.map((n, i) => {
+    const no = Math.floor((startPly + i) / 2) + 1;
+    return (n.color === 'w' ? no + '.' : (i === 0 ? no + '…' : '')) + frSan(n.san);
+  }).join(' ');
+}
+function describeT(e){
+  const base = pathNodes(e.from), tgt = pathNodes(e.target);
+  const baseTxt = base.length ? fmtMoves(base, 0) : 'position de départ';
+  const src = e.from.ch ? '<b>' + esc(e.from.ch) + '</b> : ' : '';
+  const dst = e.target.ch ? ' de <b>' + esc(e.target.ch) + '</b>' : '';
+  const goal = 'rejoint la position' + dst + ' obtenue après ' + esc(fmtMoves(tgt, 0));
+  if(e.kind === 'player')
+    return src + esc(baseTxt) + ' → l\'élève peut aussi jouer <b>' + esc(fmtMoves(e.moves, base.length)) + '</b> (coup non écrit) : ' + goal;
+  if(e.kind === 'machine')
+    return src + esc(baseTxt) + ' → l\'adversaire peut jouer <b>' + esc(fmtMoves(e.moves, base.length)) + '</b> (coup non écrit) : ' + goal;
+  return src + esc(baseTxt) + ' → l\'adversaire peut jouer <b>' + esc(fmtMoves(e.moves.slice(0, 1), base.length)) + '</b> (non écrit), puis l\'élève joue <b>' + esc(fmtMoves(e.moves.slice(1), base.length + 1)) + '</b> : ' + goal;
+}
+let transpoKey = '';
+function computeTranspositions(){
+  const key = JSON.stringify(data.etudes.map(e => [e.nom, e.couleur, e.pgn]));
+  if(key === transpoKey) return;
+  transpoKey = key;
+  const box = $('#transpoBody');
+  box.innerHTML = '<p class="sub" style="margin:0">Analyse en cours…</p>';
+  setTimeout(() => {
+    let html = '';
+    ['w', 'b'].forEach(c => {
+      const list = data.etudes.filter(e => e.couleur === c);
+      if(!list.length) return;
+      const byFen = {};
+      list.forEach(e => {
+        try {
+          const r = mergeGames(parsePGN(e.pgn));
+          if(!r) return;
+          const g = byFen[r.fen] || (byFen[r.fen] = {root:{fen:r.fen, children:[], parent:null, comment:''}});
+          mergeInto(g.root, r, e.nom);
+        } catch(x){}
+      });
+      let log = [];
+      Object.keys(byFen).forEach(k => { try { log = log.concat(addTranspositions(byFen[k].root, c)); } catch(x){} });
+      html += '<h3>Répertoire ' + (c === 'w' ? 'Blancs' : 'Noirs') + ' : ' + log.length + (log.length > 1 ? ' transpositions identifiées et ajoutées' : log.length ? ' transposition identifiée et ajoutée' : ' transposition identifiée') + '</h3>'
+        + (log.length ? '<ul>' + log.map(e => '<li>' + describeT(e) + '</li>').join('') + '</ul>' : '');
+    });
+    box.innerHTML = html || '<p class="sub" style="margin:0">Aucune étude.</p>';
+  }, 30);
+}
 
 let token = null, branch = 'main', sha = null, data = {version:1, etudes:[]}, dirty = false, editIdx = -1;
 const countCache = new WeakMap();
@@ -235,6 +375,7 @@ function setDirty(v){
 }
 function renderList(){
   const L = $('#list');
+  computeTranspositions();
   if(!data.etudes.length){ L.innerHTML = '<p class="sub" style="margin:0">Aucune étude pour le moment.</p>'; return; }
   L.innerHTML = data.etudes.map((e, i) =>
     '<div class="item"><div class="grow"><div class="nm">' + esc(e.nom) + '</div><div class="sb">Les ' + (e.couleur === 'w' ? 'Blancs' : 'Noirs') + ' · ' + linesOf(e) + ' lignes</div></div>'
