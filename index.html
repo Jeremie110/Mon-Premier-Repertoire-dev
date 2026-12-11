@@ -516,17 +516,28 @@ const mixed = [];
 /* ---------- transpositions ---------- */
 function posKey(fen){ return fen.split(' ').slice(0, 3).join(' '); }
 function mvKey(m){ return m.from + m.to + (m.promotion || ''); }
+function placementOf(fen){
+  let out = '';
+  fen.split(' ')[0].split('/').forEach(r => { for(const ch of r){ out += /\d/.test(ch) ? '.'.repeat(+ch) : ch; } });
+  return out;
+}
+function diffCount(a, b){ let d = 0; for(let i = 0; i < 64; i++) if(a[i] !== b[i]) d++; return d; }
 
 /* Dans un répertoire (études d'une même couleur réunies) :
    1. deux nœuds qui montrent la même position à la même profondeur partagent leurs continuations ;
    2. un coup non écrit qui mène à une position déjà connue (même nombre de demi-coups) est ajouté comme « transposition » :
-      côté adversaire, c'est un coup possible de la machine ; côté élève, c'est un coup accepté (liste « alts »). */
+      - coup de l'adversaire : c'est un coup possible de la machine ;
+      - coup de l'élève : c'est un coup accepté (liste « alts ») ;
+      - coup non écrit de l'adversaire, suivi d'un coup de l'élève qui mène à une position connue : les deux sont ajoutés.
+   Renvoie la liste des transpositions ajoutées. */
 function addTranspositions(root, myColor){
-  const nodes = [], idx = {};
+  const log = [];
+  const nodes = [], idx = {}, byPly = {};
   (function walk(n, ply){
-    n.ply = ply; n.alts = []; nodes.push(n);
+    n.ply = ply; n.alts = []; n.pl = placementOf(n.fen); nodes.push(n);
     const k = ply + '|' + posKey(n.fen);
     (idx[k] || (idx[k] = [])).push(n);
+    (byPly[ply] || (byPly[ply] = [])).push(n);
     n.children.forEach(c => walk(c, ply + 1));
   })(root, 0);
 
@@ -538,22 +549,47 @@ function addTranspositions(root, myColor){
     g.forEach(n => all.forEach(c => { if(!n.children.some(x => mvKey(x) === mvKey(c))) n.children.push(c); }));
   });
 
-  nodes.slice().forEach(n => {
-    const turn = n.fen.split(' ')[1];
+  const known = (ply, fen) => { const g = idx[ply + '|' + posKey(fen)]; return g && g.find(x => x.children.length); };
+  const mk = (m, fen, parent, t) => ({san:m.san, from:m.from, to:m.to, promotion:m.promotion || '', color:m.color, fen, parent,
+    children:t ? t.children : [], alts:t ? t.alts : [], comment:'', virtual:true, target:t || null});
+  const t0 = Date.now();
+
+  for(const n of nodes.slice()){
+    if(Date.now() - t0 > 4000) break;
+    const mine = (n.fen.split(' ')[1] === myColor);
     const ch = new Chess(n.fen);
-    ch.moves({verbose:true}).forEach(m => {
+    for(const m of ch.moves({verbose:true})){
       const key = mvKey(m);
-      if(n.children.some(x => mvKey(x) === key) || n.alts.some(x => mvKey(x) === key)) return;
+      if(n.children.some(x => mvKey(x) === key) || n.alts.some(x => mvKey(x) === key)) continue;
       ch.move({from:m.from, to:m.to, promotion:m.promotion});
-      const fen2 = ch.fen();
+      const fen1 = ch.fen();
+      const t1 = known(n.ply + 1, fen1);
+      if(t1){
+        const v = mk(m, fen1, n, t1);
+        (mine ? n.alts : n.children).push(v);
+        log.push({kind: mine ? 'player' : 'machine', from:n, moves:[v], target:t1});
+      } else if(!mine){
+        /* coup de l'adversaire non écrit, puis coup de l'élève qui rejoint une position connue */
+        const pl1 = placementOf(fen1);
+        if((byPly[n.ply + 2] || []).some(t => t.children.length && diffCount(pl1, t.pl) <= 4)){
+          const v1 = mk(m, fen1, n, null);
+          for(const m2 of ch.moves({verbose:true})){
+            ch.move({from:m2.from, to:m2.to, promotion:m2.promotion});
+            const fen2 = ch.fen();
+            ch.undo();
+            const t2 = known(n.ply + 2, fen2);
+            if(t2) v1.children.push(mk(m2, fen2, v1, t2));
+          }
+          if(v1.children.length){
+            n.children.push(v1);
+            v1.children.forEach(v2 => log.push({kind:'machine+player', from:n, moves:[v1, v2], target:v2.target}));
+          }
+        }
+      }
       ch.undo();
-      const g = idx[(n.ply + 1) + '|' + posKey(fen2)];
-      const t = g && g.find(x => x.children.length);
-      if(!t) return;
-      const v = {san:m.san, from:m.from, to:m.to, promotion:m.promotion || '', color:m.color, fen:fen2, parent:n, children:t.children, alts:t.alts, comment:'', virtual:true};
-      (turn === myColor ? n.alts : n.children).push(v);
-    });
-  });
+    }
+  }
+  return log;
 }
 
 function buildMixed(){
